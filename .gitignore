@@ -1,0 +1,16 @@
+# Never commit deployment or authentication artifacts
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.log
+*.jsonl
+*.tar.gz
+*.zip
+__pycache__/
+.gcp-hy2-r6/
+*token*
+*client-bundle*
+node-uri.txt
+client.yaml
