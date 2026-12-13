@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Generated remote worker. Root only; no cloud API calls or changes to SSH.
+set -Eeuo pipefail
+set +x
+umask 077
+ID=@ID@
+PROJECT=@PROJECT@
+ZONE=@ZONE@
+NAME=@NAME@
+IP=@IP@
+LABEL=@LABEL@
+R5_SHA=@R5_SHA@
+MODE=${1:-plan}
+[[ $MODE == plan || $MODE == apply ]] || { echo 'Usage: worker.sh plan|apply'; exit 2; }
+[[ $EUID == 0 ]] || { echo 'Use sudo'; exit 2; }
+[[ $# -eq 1 ]] || exit 2
+TMP=$(mktemp -d)
+OWNED=0; GUARDED=0; STAGE=preflight; RUNLOG=''
+finish(){ local rc=$?; trap - EXIT; set +e; if (( rc!=0 )); then
+  printf 'R6 FAILED stage=%s rc=%s\n' "$STAGE" "$rc" >&2
+  if [[ -n $RUNLOG ]]; then printf '%s FAILED %s rc=%s\n' "$(date -u +%FT%TZ)" "$STAGE" "$rc" >> "$RUNLOG"; fi
+  if (( OWNED && ! GUARDED )); then systemctl --no-block stop hysteria-server.service >/dev/null 2>&1 || :; echo 'R6 stopped its own HY2 service: guard not verified. No blind reinstall.' >&2; fi
+fi; rm -rf -- "$TMP"; exit "$rc"; }
+trap finish EXIT
+stage(){ STAGE=$1; printf '[R6] %s\n' "$STAGE"; if [[ -n $RUNLOG ]]; then printf '%s START %s\n' "$(date -u +%FT%TZ)" "$STAGE" >> "$RUNLOG"; fi; }
+private_dir(){ [[ ! -L "$1" ]] && install -d -m 0700 -o root -g root -- "$1" && [[ $(stat -c '%u:%a' "$1") == 0:700 ]]; }
+install_exact(){ local src=$1 dst=$2 mode=$3; if [[ -e $dst || -L $dst ]]; then [[ -f $dst && ! -L $dst && $(stat -c %u "$dst") == 0 ]] && cmp -s "$src" "$dst" && [[ $(stat -c %a "$dst") == "${mode#0}" ]] || { echo "STOP conflicting $dst" >&2; return 1; }; else install -o root -g root -m "$mode" "$src" "$dst"; fi; }
+# Decode only private temporary files; verify R5 copy.
+base64 -d >"$TMP/r5.sh" <<'B64_R5'
+@R5_B64@
+B64_R5
+base64 -d >"$TMP/addon.sh" <<'B64_ADDON'
+@ADDON_B64@
+B64_ADDON
+base64 -d >"$TMP/guard.py" <<'B64_GUARD'
+@GUARD_B64@
+B64_GUARD
+base64 -d >"$TMP/hy2-egress-guard.service" <<'B64_SERVICE'
+@SERVICE_B64@
+B64_SERVICE
+base64 -d >"$TMP/hy2-egress-guard.timer" <<'B64_TIMER'
+@TIMER_B64@
+B64_TIMER
+base64 -d >"$TMP/90-egress-guard.conf" <<'B64_GATE'
+@GATE_B64@
+B64_GATE
+[[ $(sha256sum "$TMP/r5.sh" | cut -d' ' -f1) == "$R5_SHA" ]] || { echo 'R5 SHA mismatch'; exit 1; }
+bash -n "$TMP/r5.sh"; bash -n "$TMP/addon.sh"; python3 "$TMP/guard.py" self-test
+# This marker authorizes resume only for the VM which this R6 run owns.
+MARK=/var/lib/hy2-r6/deploy.json
+python3 - "$ID" "$PROJECT" "$ZONE" "$NAME" "$IP" "$LABEL" "$R5_SHA" "$MARK" <<'PY'
+import json,os,platform,re,stat,subprocess,sys,urllib.request
+from pathlib import Path
+from datetime import datetime,timezone
+from zoneinfo import ZoneInfo
+id,project,zone,name,ip,label,sha,mark=sys.argv[1:]
+def meta(path):
+    q=urllib.request.Request('http://169.254.169.254/computeMetadata/v1/'+path,headers={'Metadata-Flavor':'Google'})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q,timeout=5) as r:
+        if r.headers.get('Metadata-Flavor')!='Google': raise RuntimeError('Not Google metadata')
+        return r.read().decode().strip()
+def require(ok,msg):
+    if not ok: raise SystemExit('STOP: '+msg)
+require((meta('instance/id'),meta('project/project-id'),meta('instance/zone').split('/')[-1],meta('instance/name'),meta('instance/network-interfaces/0/access-configs/0/external-ip'))==(id,project,zone,name,ip),'Target metadata mismatch')
+os_release=dict(x.split('=',1) for x in Path('/etc/os-release').read_text().splitlines() if '=' in x)
+require(os_release.get('ID','').strip('"')=='debian' and os_release.get('VERSION_ID','').strip('"')=='13' and platform.machine()=='x86_64','Only Debian 13 amd64 supported')
+p=Path(mark); h=Path('/etc/hysteria/.hy2-r5-ready.json')
+if p.exists() or p.is_symlink():
+    require(not p.is_symlink() and p.is_file() and p.stat().st_uid==0 and stat.S_IMODE(p.stat().st_mode)==0o600,'Unsafe R6 marker')
+    require(json.loads(p.read_text())==dict(schema=1,id=id,project=project,zone=zone,name=name,ip=ip,label=label,r5_sha256=sha),'R6 resume identity or version differs; no changes')
+    if h.exists():
+        r=json.loads(h.read_text()); require(r.get('id')==id and r.get('label')==label,'Existing R5 marker mismatch')
+else:
+    require(not any(x.exists() or x.is_symlink() for x in (Path('/usr/local/bin/hysteria'),Path('/etc/hysteria'),Path('/etc/hy2-egress-guard'),Path('/usr/local/sbin/hy2-traffic-report.py'),Path('/usr/local/sbin/hy2-disk-alert.py'))),'Existing installation detected. This script only handles fresh VMs or its own interrupted deployment.')
+    require(subprocess.run(['systemctl','cat','hysteria-server.service'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0,'Existing HY2 service')
+    require(not subprocess.check_output(['ss','-H','-lun','sport = :443']).strip(),'UDP 443 already occupied')
+if not Path('/var/lib/hy2-egress-guard/state.json').exists():
+    now=datetime.now(timezone.utc); btime=int(next(x.split()[1] for x in Path('/proc/stat').read_text().splitlines() if x.startswith('btime ')))
+    boot=datetime.fromtimestamp(btime,timezone.utc); pt=ZoneInfo('America/Los_Angeles')
+    require(now.strftime('%Y-%m')==now.astimezone(pt).strftime('%Y-%m')==boot.strftime('%Y-%m')==boot.astimezone(pt).strftime('%Y-%m'),'Fresh quota baseline crosses UTC/Pacific monthly boundary; do not guess initial traffic')
+print('REMOTE_IDENTITY PASS',id,zone,name,ip)
+PY
+R5ARGS=(--mode fresh --expected-ip "$IP" --instance-id "$ID" --label "$LABEL")
+stage r5_plan
+bash "$TMP/r5.sh" "${R5ARGS[@]}"
+if [[ $MODE == plan ]]; then echo 'R6_REMOTE_PLAN_PASS'; exit 0; fi
+# A second live identity check was just completed. Only now persist ownership.
+private_dir /var/lib/hy2-r6
+private_dir /var/log/hy2-deploy/r6
+exec 9>/var/lib/hy2-r6/install.lock
+flock -n 9 || { echo 'Another R6 install is running'; exit 1; }
+RUNLOG=$(mktemp /var/log/hy2-deploy/r6/run-XXXXXXXX.log)
+python3 - "$MARK" "$ID" "$PROJECT" "$ZONE" "$NAME" "$IP" "$LABEL" "$R5_SHA" <<'PY'
+import json,os,sys
+from pathlib import Path
+p=Path(sys.argv[1]); id,project,zone,name,ip,label,sha=sys.argv[2:]
+s=dict(schema=1,id=id,project=project,zone=zone,name=name,ip=ip,label=label,r5_sha256=sha)
+if p.exists():
+    if json.loads(p.read_text())!=s: raise SystemExit('R6 marker mismatch')
+else:
+    fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as f: json.dump(s,f); f.flush(); os.fsync(f.fileno())
+PY
+OWNED=1
+# If earlier R6 failed after the R5 ready marker, a stopped service may be safely
+# restarted only after checking the exact R5 hashes. Never replace credentials.
+if [[ -f /etc/hysteria/.hy2-r5-ready.json ]] && ! systemctl is-active --quiet hysteria-server.service; then
+  stage resume_existing_r6
+  python3 - "$ID" "$IP" "$LABEL" <<'PY'
+import json,hashlib,sys
+from pathlib import Path
+m=json.loads(Path('/etc/hysteria/.hy2-r5-ready.json').read_text()); i,ip,label=sys.argv[1:]
+if (m.get('id'),m.get('public_ip'),m.get('label'))!=(i,ip,label): raise SystemExit('Resume identity mismatch')
+for key,path in [('config_sha256','/etc/hysteria/config.yaml'),('cert_sha256','/etc/hysteria/server.crt')]:
+    if m.get(key)!=hashlib.sha256(Path(path).read_bytes()).hexdigest(): raise SystemExit('Resume hash mismatch')
+PY
+  systemctl start hysteria-server.service
+fi
+stage r5_apply
+bash "$TMP/r5.sh" "${R5ARGS[@]}" --confirm-cloud-ingress --apply
+# Readback: R5 completion marker is the gate, not merely a printed message.
+python3 - "$ID" "$LABEL" <<'PY'
+import json,sys
+from pathlib import Path
+for f in ('.hy2-r5-ready.json','.hy2-r5-monitor.json'):
+    m=json.loads((Path('/etc/hysteria')/f).read_text())
+    if m.get('profile')!='gcp' or m.get('id')!=sys.argv[1] or m.get('label')!=sys.argv[2]: raise SystemExit('R5 completion mismatch')
+PY
+stage disk_apt_addon
+private_dir /var/lib/hy2-disk-alert
+bash "$TMP/addon.sh"
+stage egress_guard
+IFACE=$(python3 -c 'import json;print(json.load(open("/etc/hysteria/.hy2-r5-ready.json"))["iface"])')
+[[ $IFACE =~ ^[A-Za-z0-9_.-]{1,15}$ && $IFACE != lo && -r /sys/class/net/$IFACE/statistics/tx_bytes ]] || { echo 'Invalid interface'; exit 1; }
+private_dir /etc/hy2-egress-guard
+private_dir /var/lib/hy2-egress-guard
+python3 - "$ID" "$IFACE" "$LABEL" "$TMP/config.json" <<'PY'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[4]); p.write_text(json.dumps(dict(schema=2,id=sys.argv[1],iface=sys.argv[2],label=sys.argv[3],limit=190000000000))+'\n'); p.chmod(0o600)
+PY
+NEW=0
+if [[ ! -e /etc/hy2-egress-guard/config.json && ! -L /etc/hy2-egress-guard/config.json ]]; then
+  [[ ! -e /var/lib/hy2-egress-guard/state.json && ! -L /var/lib/hy2-egress-guard/state.json ]] || { echo 'Orphan guard state; no reset'; exit 1; }
+  NEW=1
+else
+  [[ -f /var/lib/hy2-egress-guard/state.json && ! -L /var/lib/hy2-egress-guard/state.json ]] || { echo 'Guard state missing; do not reset'; exit 1; }
+fi
+install_exact "$TMP/guard.py" /usr/local/sbin/hy2-egress-guard.py 0755
+install_exact "$TMP/config.json" /etc/hy2-egress-guard/config.json 0600
+if (( NEW )); then python3 /usr/local/sbin/hy2-egress-guard.py init; else python3 /usr/local/sbin/hy2-egress-guard.py status; fi
+install_exact "$TMP/hy2-egress-guard.service" /etc/systemd/system/hy2-egress-guard.service 0644
+install_exact "$TMP/hy2-egress-guard.timer" /etc/systemd/system/hy2-egress-guard.timer 0644
+[[ ! -L /etc/systemd/system/hysteria-server.service.d ]] || exit 1
+install -d -m 0755 -o root -g root /etc/systemd/system/hysteria-server.service.d
+install_exact "$TMP/90-egress-guard.conf" /etc/systemd/system/hysteria-server.service.d/90-egress-guard.conf 0644
+systemd-analyze verify /etc/systemd/system/hy2-egress-guard.service /etc/systemd/system/hy2-egress-guard.timer hysteria-server.service
+systemctl daemon-reload
+systemctl enable --now hy2-egress-guard.timer
+systemctl start hy2-egress-guard.service
+[[ $(systemctl show -p Result --value hy2-egress-guard.service) == success ]]
+for s in hysteria-server.service vnstat.service hy2-traffic-monitor.timer hy2-disk-alert.timer apt-cache-clean.timer hy2-egress-guard.timer; do
+  systemctl is-active --quiet "$s"; systemctl is-enabled --quiet "$s"
+done
+python3 /usr/local/sbin/hy2-egress-guard.py status
+GUARDED=1
+echo 'EGRESS_GUARD_READY 190000000000 bytes'
+stage private_client_export
+[[ -n ${SUDO_USER:-} && $SUDO_USER != root ]] || { echo 'Run via sudo from the SSH user'; exit 1; }
+HOME_USER=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+[[ -n $HOME_USER && -d $HOME_USER ]]
+TARGET="$HOME_USER/hy2-r6-client-$ID.tar.gz"
+# Write with SSH user privileges, never as root into a user-controlled path.
+runuser -u "$SUDO_USER" -- sh -c 'umask 077; [ ! -L "$1" ] || exit 1; t=$(mktemp "$1.tmp.XXXXXX") || exit 1; trap "rm -f -- \"$t\"" EXIT; cat > "$t" && chmod 600 "$t" && mv -fT "$t" "$1"' sh "$TARGET" </root/hy2-r5-client-bundle.tar.gz
+[[ $(sha256sum "$TARGET" | cut -d' ' -f1) == "$(sha256sum /root/hy2-r5-client-bundle.tar.gz | cut -d' ' -f1)" ]]
+printf '%s SERVER_READY Gmail_external_timer_reboot_NOT_VERIFIED\n' "$(date -u +%FT%TZ)" >> "$RUNLOG"
+echo "R6_SERVER_READY; external Windows/Gmail delivery/natural timer/reboot/actual shutdown not verified; log=$RUNLOG"

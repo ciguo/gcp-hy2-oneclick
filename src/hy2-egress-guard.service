@@ -1,0 +1,11 @@
+[Unit]
+Description=HY2 local 190 GB egress shutdown guard
+After=local-fs.target vnstat.service
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+StateDirectory=hy2-egress-guard
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /usr/local/sbin/hy2-egress-guard.py run
+TimeoutStartSec=55

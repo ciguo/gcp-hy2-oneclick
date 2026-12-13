@@ -1,0 +1,9 @@
+[Unit]
+Description=Check monthly live TX every ten seconds
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=hy2-egress-guard.service
+[Install]
+WantedBy=timers.target
